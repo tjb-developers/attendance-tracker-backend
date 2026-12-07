@@ -1,0 +1,19 @@
+[build]
+  publish = "public"
+  functions = "netlify/functions"
+
+[functions]
+  node_bundler = "esbuild"
+  included_files = ["src/**", "sql/**"]
+
+[functions."outbox-worker"]
+  schedule = "* * * * *"
+
+[functions."absent-sweep"]
+  schedule = "29 18 * * *"
+
+[[redirects]]
+  from = "/*"
+  to = "/.netlify/functions/api/:splat"
+  status = 200
+  force = true
