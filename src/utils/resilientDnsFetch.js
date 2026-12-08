@@ -274,8 +274,13 @@ export function createResilientFetch({ dnsServers = DEFAULT_PUBLIC_DNS, fallback
     const targetUrl = new URL(webReq.url);
     const host = targetUrl.hostname.toLowerCase();
 
-    // Local development endpoints use native fetch directly
-    if (host === 'localhost' || host === '127.0.0.1' || host === '::1') {
+    // Local development endpoints and cloud serverless runtimes use native fetch directly
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME)
+    ) {
       return fetch(webReq);
     }
 

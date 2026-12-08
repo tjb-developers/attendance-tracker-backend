@@ -2740,7 +2740,58 @@ async function runTests() {
       isBase64Encoded: false
     }, {});
     assert.strictEqual(netlifyDirectRes.statusCode, 200);
-    console.log('    ✓ Netlify serverless handler routed both rewritten and direct paths');
+
+    const netlifyRootRes = await netlifyApiHandler({
+      httpMethod: 'GET',
+      path: '/',
+      headers: { host: 'attendancetracker-api.netlify.app', 'x-nf-client-connection-ip': '203.0.113.11' },
+      queryStringParameters: null,
+      body: null,
+      isBase64Encoded: false
+    }, {});
+    assert.strictEqual(netlifyRootRes.statusCode, 200);
+    assert.strictEqual(JSON.parse(netlifyRootRes.body).status, 'online');
+
+    const corsPreflightRes = await netlifyApiHandler({
+      httpMethod: 'OPTIONS',
+      path: '/api/v1/auth/login',
+      headers: {
+        host: 'attendancetracker-api.netlify.app',
+        origin: 'https://attendancetracker.tripurajalboard.com',
+        'access-control-request-method': 'POST'
+      },
+      queryStringParameters: null,
+      body: null,
+      isBase64Encoded: false
+    }, {});
+    assert.ok([200, 204].includes(corsPreflightRes.statusCode));
+    assert.strictEqual(
+      corsPreflightRes.headers['access-control-allow-origin'],
+      'https://attendancetracker.tripurajalboard.com'
+    );
+
+    const prevNetlifyEnv = process.env.NETLIFY;
+    process.env.NETLIFY = 'true';
+    try {
+      const sseRes = await netlifyApiHandler({
+        httpMethod: 'GET',
+        path: '/api/v1/notifications/stream',
+        headers: {
+          host: 'attendancetracker-api.netlify.app',
+          authorization: `Bearer ${dummyToken}`,
+          'x-nf-client-connection-ip': '203.0.113.12'
+        },
+        queryStringParameters: null,
+        body: null,
+        isBase64Encoded: false
+      }, {});
+      assert.strictEqual(sseRes.statusCode, 200);
+      assert.ok(String(sseRes.body || '').includes('event: connected'));
+    } finally {
+      if (prevNetlifyEnv === undefined) delete process.env.NETLIFY;
+      else process.env.NETLIFY = prevNetlifyEnv;
+    }
+    console.log('    ✓ Netlify serverless handler, CORS preflight & stateless SSE fallback verified');
 
     console.log('\n================================================================================');
     console.log(' ALL TESTS PASSED: VALIDATION, AUTH, AND CONTROLLER RPC CALLS VERIFIED!');

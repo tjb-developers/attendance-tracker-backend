@@ -219,10 +219,13 @@ export const notificationController = {
       }
     }
 
-    req.setTimeout?.(0);
-    res.setTimeout?.(0);
-    req.socket?.setKeepAlive?.(true, 15000);
-    res.socket?.setNoDelay?.(true);
+    const isServerless = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME);
+    if (!isServerless) {
+      if (typeof req.socket?.setTimeout === 'function') req.setTimeout(0);
+      if (typeof res.socket?.setTimeout === 'function') res.setTimeout(0);
+      if (typeof req.socket?.setKeepAlive === 'function') req.socket.setKeepAlive(true, 15000);
+      if (typeof res.socket?.setNoDelay === 'function') res.socket.setNoDelay(true);
+    }
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -231,7 +234,7 @@ export const notificationController = {
     res.flushHeaders?.();
 
     res.write(
-      `event: connected\ndata: ${JSON.stringify({
+      `retry: 5000\nevent: connected\ndata: ${JSON.stringify({
         success: true,
         mode: config.outbox.deliveryMode,
         userId,
@@ -265,6 +268,14 @@ export const notificationController = {
       } catch {
         // Ignore replay lookup failure; keep live stream open
       }
+    }
+
+    // Classic Netlify Functions buffer responses until res.end(); close cleanly so EventSource auto-reconnects
+    if (isServerless) {
+      if (!res.writableEnded) {
+        res.end();
+      }
+      return;
     }
 
     const unsubscribe = notificationBroker.subscribe({

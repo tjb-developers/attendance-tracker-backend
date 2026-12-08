@@ -5,6 +5,11 @@ let pollTimer = null;
 let workerActive = false;
 let isSweeping = false;
 let resweepQueued = false;
+let activeNudgePromise = null;
+
+function isServerlessRuntime() {
+  return Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME);
+}
 
 /**
  * Runs one non-overlapping outbox dispatch sweep. If nudged while busy,
@@ -30,10 +35,13 @@ export async function runOutboxSweep({ source = 'poll', batchSize = config.outbo
     return { claimed: 0, sent: 0, failed: 0, error: err?.message || 'Unexpected error' };
   } finally {
     isSweeping = false;
-    if (resweepQueued && workerActive) {
+    if (resweepQueued && (workerActive || isServerlessRuntime())) {
       resweepQueued = false;
-      setImmediate(() => {
-        void runOutboxSweep({ source: 'queued', batchSize });
+      const queuedPromise = runOutboxSweep({ source: 'queued', batchSize });
+      activeNudgePromise = queuedPromise.finally(() => {
+        if (activeNudgePromise === queuedPromise) {
+          activeNudgePromise = null;
+        }
       });
     }
   }
@@ -45,9 +53,35 @@ export async function runOutboxSweep({ source = 'poll', batchSize = config.outbo
  */
 export function nudgeOutboxWorker() {
   if (!config.outbox.enabled || config.nodeEnv === 'test') return;
+  if (isServerlessRuntime()) {
+    const p = runOutboxSweep({ source: 'nudge' });
+    activeNudgePromise = p.finally(() => {
+      if (activeNudgePromise === p) {
+        activeNudgePromise = null;
+      }
+    });
+    return;
+  }
   setImmediate(() => {
     void runOutboxSweep({ source: 'nudge' });
   });
+}
+
+/**
+ * Waits briefly for any in-flight serverless outbox nudge sweep to settle
+ * before the Lambda/Netlify Function freezes after sending its HTTP response.
+ */
+export async function flushOutboxWorker(timeoutMs = 3500) {
+  const pending = activeNudgePromise;
+  if (!pending) return { flushed: false };
+  await Promise.race([
+    pending.catch(() => null),
+    new Promise((resolve) => {
+      const timer = setTimeout(resolve, timeoutMs);
+      timer.unref?.();
+    })
+  ]);
+  return { flushed: true };
 }
 
 /**
