@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import dotenv from 'dotenv';
 dotenv.config();
 
@@ -9,7 +10,7 @@ export const config = {
     .split(',')
     .map(o => o.trim()),
   jwt: {
-    secret: process.env.JWT_SECRET || 'tjb_attendance_jwt_super_secret_tripura_jal_board_2026',
+    secret: process.env.JWT_SECRET || (process.env.NODE_ENV === 'production' ? '' : crypto.randomBytes(32).toString('hex')),
     expiresIn: process.env.JWT_EXPIRES_IN || '7d'
   },
   supabase: {
