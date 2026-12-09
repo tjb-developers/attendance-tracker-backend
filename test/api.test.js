@@ -53,6 +53,7 @@ import {
 } from '../src/services/otpService.js';
 import { notificationService } from '../src/services/notificationService.js';
 import { isSinkholeOrPrivateIp, resolvePublicIpv4 } from '../src/utils/resilientDnsFetch.js';
+import { handleUnverifiedLogin } from '../src/controllers/authController.js';
 
 let server;
 let baseUrl;
@@ -2960,6 +2961,65 @@ async function runTests() {
       setMailerTransportOverride(null);
     }
     console.log('    ✓ Notification Outbox Nodemailer templates, Admin/Employee resolution & retry handling verified');
+
+    console.log('\n--> Testing unverified login OTP auto-send (handleUnverifiedLogin)');
+    const mockRes = () => {
+      const out = { statusCode: 200, body: null };
+      out.status = (code) => { out.statusCode = code; return out; };
+      out.json = (payload) => { out.body = payload; return out; };
+      return out;
+    };
+    let issuedArgs = null;
+    const sentLoginRes = await handleUnverifiedLogin({
+      req: { headers: {}, ip: '127.0.0.1' },
+      res: mockRes(),
+      email: 'Koyikok953@GameLug.com',
+      findAccount: async () => ({
+        user_id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1',
+        user_status: 'active',
+        user_role: 'employee',
+        office_id: sampleOfficeUuid,
+        office_name: 'HQ Agartala',
+        emp_name: 'Koyikok Test'
+      }),
+      issueOtp: async (args) => {
+        issuedArgs = args;
+        return { sent: true, queued: false, expiresAt: '2026-12-09T09:00:00Z' };
+      },
+      auditLog: async () => {}
+    });
+    assert.strictEqual(sentLoginRes.statusCode, 403);
+    assert.strictEqual(sentLoginRes.body.code, 'EMAIL_NOT_VERIFIED');
+    assert.strictEqual(sentLoginRes.body.requires_otp_verification, true);
+    assert.strictEqual(sentLoginRes.body.otp_sent, true);
+    assert.strictEqual(issuedArgs.purpose, 'registration');
+    assert.strictEqual(issuedArgs.email, 'koyikok953@gamelug.com');
+
+    const cooldownLoginRes = await handleUnverifiedLogin({
+      req: { headers: {}, ip: '127.0.0.1' },
+      res: mockRes(),
+      email: 'koyikok953@gamelug.com',
+      findAccount: async () => ({ user_id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', user_status: 'active' }),
+      issueOtp: async () => ({ sent: false, status: 429, retryAfterSeconds: 42 }),
+      auditLog: async () => {}
+    });
+    assert.strictEqual(cooldownLoginRes.statusCode, 403);
+    assert.strictEqual(cooldownLoginRes.body.requires_otp_verification, true);
+    assert.strictEqual(cooldownLoginRes.body.cooldown_active, true);
+    assert.strictEqual(cooldownLoginRes.body.retry_after_seconds, 42);
+
+    let suspendedOtpCalled = false;
+    const suspendedLoginRes = await handleUnverifiedLogin({
+      req: { headers: {}, ip: '127.0.0.1' },
+      res: mockRes(),
+      email: 'suspended@gamelug.com',
+      findAccount: async () => ({ user_id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee2', user_status: 'suspended' }),
+      issueOtp: async () => { suspendedOtpCalled = true; return { sent: true }; },
+      auditLog: async () => {}
+    });
+    assert.strictEqual(suspendedLoginRes.statusCode, 403);
+    assert.strictEqual(suspendedOtpCalled, false);
+    console.log('    ✓ Unverified login auto-sends OTP, preserves popup on cooldown, and blocks suspended accounts');
 
     console.log('\n================================================================================');
     console.log(' ALL TESTS PASSED: VALIDATION, AUTH, AND CONTROLLER RPC CALLS VERIFIED!');

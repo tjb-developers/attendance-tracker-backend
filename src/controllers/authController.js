@@ -107,6 +107,119 @@ async function fetchLoginProfile(res, accessToken) {
   };
 }
 
+export async function handleUnverifiedLogin({
+  req,
+  res,
+  email,
+  findAccount = findUserAccountByEmail,
+  issueOtp = otpService.issueAndSendOtp.bind(otpService),
+  auditLog = recordAuditLog
+}) {
+  const normalizedEmail = normalizeEmail(email);
+  const existing = await findAccount(normalizedEmail).catch(() => null);
+
+  if (existing && (existing.user_status === 'inactive' || existing.user_status === 'suspended')) {
+    return res.status(403).json({
+      error: 'Account is inactive or suspended'
+    });
+  }
+
+  const otpRes = await issueOtp({
+    email: normalizedEmail,
+    purpose: 'registration',
+    role: existing?.user_role || 'employee',
+    userId: existing?.user_id || null,
+    officeId: existing?.office_id || null,
+    officeName: existing?.office_name || '',
+    recipientName: existing?.emp_name || '',
+    enforceCooldown: true
+  });
+
+  if (otpRes?.sent) {
+    await auditLog({
+      req,
+      actor: {
+        id: existing?.user_id || normalizedEmail,
+        name: existing?.emp_name || null,
+        email: normalizedEmail
+      },
+      action: 'REGISTRATION_OTP_SEND',
+      entity: 'auth',
+      entityId: existing?.user_id || normalizedEmail,
+      payload: {
+        email: normalizedEmail,
+        role: existing?.user_role || 'employee',
+        trigger: 'login_unverified',
+        queued: false
+      }
+    });
+
+    return res.status(403).json({
+      error: 'Email verification required. Please enter the OTP sent to your email.',
+      code: 'EMAIL_NOT_VERIFIED',
+      requires_otp_verification: true,
+      email: normalizedEmail,
+      otp_sent: true,
+      otp_queued: false,
+      otp_expires_at: otpRes.expiresAt || null
+    });
+  }
+
+  if (otpRes?.status === 429) {
+    return res.status(403).json({
+      error: `Email verification required. An OTP was already sent to your email. Please check your inbox or wait ${otpRes.retryAfterSeconds}s to resend.`,
+      code: 'EMAIL_NOT_VERIFIED',
+      requires_otp_verification: true,
+      email: normalizedEmail,
+      otp_sent: false,
+      otp_queued: false,
+      cooldown_active: true,
+      retry_after_seconds: otpRes.retryAfterSeconds
+    });
+  }
+
+  if (otpRes?.queued) {
+    await auditLog({
+      req,
+      actor: {
+        id: existing?.user_id || normalizedEmail,
+        name: existing?.emp_name || null,
+        email: normalizedEmail
+      },
+      action: 'REGISTRATION_OTP_SEND',
+      entity: 'auth',
+      entityId: existing?.user_id || normalizedEmail,
+      payload: {
+        email: normalizedEmail,
+        role: existing?.user_role || 'employee',
+        trigger: 'login_unverified',
+        queued: true
+      }
+    });
+
+    return res.status(403).json({
+      error: 'Email verification required. Your verification OTP is queued for delivery.',
+      code: 'EMAIL_NOT_VERIFIED',
+      requires_otp_verification: true,
+      email: normalizedEmail,
+      otp_sent: false,
+      otp_queued: true,
+      outbox_id: otpRes.outboxId || null,
+      otp_expires_at: otpRes.expiresAt || null
+    });
+  }
+
+  return res.status(403).json({
+    error: 'Email verification required. Please use Resend OTP to receive your verification code.',
+    code: 'EMAIL_NOT_VERIFIED',
+    requires_otp_verification: true,
+    email: normalizedEmail,
+    otp_sent: false,
+    otp_queued: false,
+    ...(otpRes?.error ? { otp_error: otpRes.error } : {})
+  });
+}
+
 /**
  * Auth Controller
  * Directly calls Supabase Auth and PostgreSQL RPC functions:
@@ -135,12 +248,7 @@ export const authController = {
         console.error(`[Auth] Login failed for ${email}:`, errMsg);
 
         if (errMsg.toLowerCase().includes('email not confirmed')) {
-          return res.status(403).json({
-            error: 'Email verification required. Please enter the OTP sent to your email.',
-            code: 'EMAIL_NOT_VERIFIED',
-            requires_otp_verification: true,
-            email: normalizedEmail
-          });
+          return handleUnverifiedLogin({ req, res, email: normalizedEmail });
         }
 
         return res.status(401).json({
@@ -448,7 +556,7 @@ export const authController = {
       const email = normalizeEmail(req.body.email);
       const existing = await findUserAccountByEmail(email);
 
-      if (!existing || existing.email_confirmed || existing.user_status === 'inactive') {
+      if (!existing || existing.email_confirmed || existing.user_status === 'inactive' || existing.user_status === 'suspended') {
         return res.status(200).json({
           success: true,
           message: 'If an unverified account exists for this email, a verification OTP has been sent.'
