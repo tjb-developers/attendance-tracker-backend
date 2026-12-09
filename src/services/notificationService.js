@@ -3,6 +3,7 @@ import { getFirebaseMessaging } from '../config/firebase.js';
 import { config } from '../config/env.js';
 import { notificationBroker } from './notificationBroker.js';
 import { dispatchOtpOutboxEntry } from './otpService.js';
+import { isMailerConfigured, sendNotificationEmail } from './mailerService.js';
 
 const STALE_TOKEN_ERROR_CODES = new Set([
   'messaging/registration-token-not-registered',
@@ -193,6 +194,332 @@ async function resolveActorDisplayName(actorId, officeId) {
   }
 
   return 'TJB Administration';
+}
+
+const VALID_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const EMAIL_BATCH_SIZE = 5;
+
+function normalizeRecipientEmail(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  return VALID_EMAIL_REGEX.test(trimmed) ? trimmed : null;
+}
+
+/**
+ * Resolves active recipient names & email addresses (from `public."Employee"`, `public."User"`,
+ * `public."AdminOffice"`, and Auth fallback) for a NotificationOutbox row.
+ */
+export async function resolveOutboxEmailRecipients(entry, deps = {}) {
+  const db = deps.supabase || supabaseAdmin;
+  const officeId = entry?.office_id ? String(entry.office_id).trim() : null;
+  const scope = String(entry?.target_scope || 'employees').trim().toLowerCase();
+  const explicitIds = [...new Set(
+    [
+      entry?.target_emp_id,
+      ...(Array.isArray(entry?.target_emp_ids) ? entry.target_emp_ids : [])
+    ]
+      .filter(Boolean)
+      .map(String)
+  )];
+
+  let officeName = '';
+  if (officeId) {
+    try {
+      const { data: off } = await db
+        .from('Office')
+        .select('office_name')
+        .eq('office_id', officeId)
+        .maybeSingle();
+      officeName = off?.office_name ? String(off.office_name).trim() : '';
+    } catch {
+      officeName = '';
+    }
+  }
+
+  const recipientMap = new Map(); // normalizedEmail -> { emp_id, name, email }
+  const addCandidate = ({ emp_id = null, name = '', email = '' }) => {
+    const cleanEmail = normalizeRecipientEmail(email);
+    if (!cleanEmail) return;
+    if (!recipientMap.has(cleanEmail)) {
+      recipientMap.set(cleanEmail, {
+        emp_id: emp_id ? String(emp_id) : null,
+        name: normalizeOptionalString(name) || '',
+        email: cleanEmail
+      });
+    }
+  };
+
+  const fetchUserStatusMap = async (ids) => {
+    const statusMap = new Map();
+    if (!Array.isArray(ids) || ids.length === 0) return statusMap;
+    try {
+      const { data: users } = await db
+        .from('User')
+        .select('"user_Id", user_status')
+        .in('user_Id', ids);
+      if (Array.isArray(users)) {
+        for (const u of users) {
+          if (u?.user_Id) {
+            statusMap.set(String(u.user_Id), String(u.user_status || 'active').toLowerCase());
+          }
+        }
+      }
+    } catch {
+      // Ignore user lookup failure
+    }
+    return statusMap;
+  };
+
+  const isActiveStatus = (statusMap, id) => {
+    const status = statusMap.get(String(id));
+    return !status || status === 'active';
+  };
+
+  try {
+    if (scope === 'employees' || explicitIds.length > 0) {
+      if (explicitIds.length === 0) {
+        return { officeName, recipients: [] };
+      }
+
+      const [{ data: empRows }, statusMap] = await Promise.all([
+        db
+          .from('Employee')
+          .select('emp_id, emp_name, emp_email')
+          .in('emp_id', explicitIds),
+        fetchUserStatusMap(explicitIds)
+      ]);
+
+      const foundIds = new Set();
+      for (const emp of Array.isArray(empRows) ? empRows : []) {
+        const id = emp?.emp_id ? String(emp.emp_id) : null;
+        if (!id) continue;
+        foundIds.add(id);
+        if (isActiveStatus(statusMap, id)) {
+          addCandidate({ emp_id: id, name: emp.emp_name, email: emp.emp_email });
+        }
+      }
+
+      const missingIds = explicitIds.filter((id) => !foundIds.has(id) && isActiveStatus(statusMap, id));
+      for (const missingId of missingIds) {
+        try {
+          const { data: authData } = await db.auth.admin.getUserById(missingId);
+          if (authData?.user?.email) {
+            addCandidate({
+              emp_id: missingId,
+              name: authData.user.user_metadata?.full_name || authData.user.user_metadata?.emp_name || '',
+              email: authData.user.email
+            });
+          }
+        } catch {
+          // Ignore individual auth lookup failure
+        }
+      }
+
+      return { officeName, recipients: [...recipientMap.values()] };
+    }
+
+    if (scope === 'office' && officeId) {
+      const [
+        { data: primaryEmpRows },
+        { data: officeUserRows },
+        { data: adminOfficeRows }
+      ] = await Promise.all([
+        db
+          .from('Employee')
+          .select('emp_id, emp_name, emp_email')
+          .eq('emp_official_id', officeId),
+        db
+          .from('User')
+          .select('"user_Id", user_status')
+          .eq('office_id', officeId),
+        db
+          .from('AdminOffice')
+          .select('admin_id')
+          .eq('office_id', officeId)
+      ]);
+
+      const statusMap = new Map();
+      const allIds = new Set();
+      for (const u of Array.isArray(officeUserRows) ? officeUserRows : []) {
+        if (u?.user_Id) {
+          const id = String(u.user_Id);
+          allIds.add(id);
+          statusMap.set(id, String(u.user_status || 'active').toLowerCase());
+        }
+      }
+
+      const empById = new Map();
+      for (const emp of Array.isArray(primaryEmpRows) ? primaryEmpRows : []) {
+        if (emp?.emp_id) {
+          const id = String(emp.emp_id);
+          allIds.add(id);
+          empById.set(id, emp);
+        }
+      }
+      for (const ao of Array.isArray(adminOfficeRows) ? adminOfficeRows : []) {
+        if (ao?.admin_id) {
+          allIds.add(String(ao.admin_id));
+        }
+      }
+
+      const idsMissingStatus = [...allIds].filter((id) => !statusMap.has(id));
+      if (idsMissingStatus.length > 0) {
+        const extraStatuses = await fetchUserStatusMap(idsMissingStatus);
+        for (const [k, v] of extraStatuses.entries()) {
+          statusMap.set(k, v);
+        }
+      }
+
+      const activeMissingEmpIds = [...allIds].filter((id) => !empById.has(id) && isActiveStatus(statusMap, id));
+      if (activeMissingEmpIds.length > 0) {
+        try {
+          const { data: extraEmpRows } = await db
+            .from('Employee')
+            .select('emp_id, emp_name, emp_email')
+            .in('emp_id', activeMissingEmpIds);
+          for (const emp of Array.isArray(extraEmpRows) ? extraEmpRows : []) {
+            if (emp?.emp_id) empById.set(String(emp.emp_id), emp);
+          }
+        } catch {
+          // Ignore lookup failure
+        }
+      }
+
+      for (const [id, emp] of empById.entries()) {
+        if (isActiveStatus(statusMap, id)) {
+          addCandidate({ emp_id: id, name: emp.emp_name, email: emp.emp_email });
+        }
+      }
+
+      return { officeName, recipients: [...recipientMap.values()] };
+    }
+
+    // all_employees or fallback
+    const [{ data: empRows }, { data: userRows }] = await Promise.all([
+      db.from('Employee').select('emp_id, emp_name, emp_email'),
+      db.from('User').select('"user_Id", user_status')
+    ]);
+
+    const statusMap = new Map();
+    for (const u of Array.isArray(userRows) ? userRows : []) {
+      if (u?.user_Id) {
+        statusMap.set(String(u.user_Id), String(u.user_status || 'active').toLowerCase());
+      }
+    }
+
+    for (const emp of Array.isArray(empRows) ? empRows : []) {
+      const id = emp?.emp_id ? String(emp.emp_id) : null;
+      if (id && isActiveStatus(statusMap, id)) {
+        addCandidate({ emp_id: id, name: emp.emp_name, email: emp.emp_email });
+      }
+    }
+
+    return { officeName, recipients: [...recipientMap.values()] };
+  } catch (err) {
+    console.warn('[Outbox Mailer] Failed resolving recipient emails:', err?.message || err);
+    return { officeName, recipients: [...recipientMap.values()] };
+  }
+}
+
+/**
+ * Sends Nodemailer notification emails to every resolved Employee / Office Admin email
+ * associated with a NotificationOutbox entry.
+ */
+export async function sendOutboxNotificationEmails(entry, options = {}) {
+  if (!config.outbox.emailEnabled) {
+    return {
+      attempted: 0,
+      sentCount: 0,
+      failedCount: 0,
+      skipped: true,
+      reason: 'outbox_email_disabled'
+    };
+  }
+
+  if (!isMailerConfigured()) {
+    return {
+      attempted: 0,
+      sentCount: 0,
+      failedCount: 0,
+      skipped: true,
+      reason: 'smtp_not_configured'
+    };
+  }
+
+  const resolveFn = options.resolveRecipients || resolveOutboxEmailRecipients;
+  const sendEmailFn = options.sendEmail || sendNotificationEmail;
+  const { officeName, recipients } = await resolveFn(entry);
+
+  if (!Array.isArray(recipients) || recipients.length === 0) {
+    return {
+      attempted: 0,
+      sentCount: 0,
+      failedCount: 0,
+      skipped: true,
+      reason: 'no_recipient_emails'
+    };
+  }
+
+  const eventType = entry?.event_type || entry?.type || 'announcement';
+  const title = entry?.title || 'New Notification';
+  const message = normalizeOptionalString(entry?.message) ?? '';
+  const senderName = entry?.sender_name || (officeName ? `${officeName} Admin` : 'TJB Administration');
+  const attachment = entry?.attachment || null;
+  const metadata = entry?.metadata || null;
+  const createdAt = entry?.created_at || null;
+
+  let sentCount = 0;
+  let failedCount = 0;
+  const deliveredRecipients = [];
+  const errors = [];
+
+  for (let i = 0; i < recipients.length; i += EMAIL_BATCH_SIZE) {
+    const chunk = recipients.slice(i, i + EMAIL_BATCH_SIZE);
+    const results = await Promise.all(
+      chunk.map(async (recipient) => {
+        const res = await sendEmailFn({
+          to: recipient.email,
+          eventType,
+          title,
+          message,
+          senderName,
+          recipientName: recipient.name,
+          officeName,
+          attachment,
+          metadata,
+          createdAt
+        });
+        return { recipient, res };
+      })
+    );
+
+    for (const { recipient, res } of results) {
+      if (res?.sent) {
+        sentCount += 1;
+        deliveredRecipients.push(recipient.email);
+      } else {
+        failedCount += 1;
+        if (res?.error) {
+          errors.push(`${recipient.email}: ${res.error}`);
+        }
+      }
+    }
+  }
+
+  if (sentCount > 0 || failedCount > 0) {
+    console.log(
+      `[Outbox Mailer] type=${eventType} attempted=${recipients.length} sent=${sentCount} failed=${failedCount}`
+    );
+  }
+
+  return {
+    attempted: recipients.length,
+    sentCount,
+    failedCount,
+    skipped: false,
+    deliveredRecipients: deliveredRecipients.slice(0, 20),
+    ...(errors.length > 0 ? { error: errors[0], errors: errors.slice(0, 5) } : {})
+  };
 }
 
 async function deleteStaleTokens(tokens) {
@@ -409,51 +736,73 @@ export const notificationService = {
   },
 
   /**
-   * Delivers one claimed NotificationOutbox entry.
-   * Default mode (`supabase`): publishes live via SSE broker and materializes into `public."Notification"`
-   * via `complete_notification_outbox` (zero Firebase dependency).
+   * Delivers one claimed NotificationOutbox entry:
+   * - `email_otp`: retries encrypted Nodemailer OTP delivery
+   * - All other types: broadcasts via SSE (on initial attempt), sends Nodemailer notification
+   *   emails to targeted Employee / Admin emails, and optionally dispatches FCM push messages.
    */
-  async dispatchOutboxEntry(entry) {
+  async dispatchOutboxEntry(entry, options = {}) {
     if (entry?.event_type === 'email_otp') {
       return dispatchOtpOutboxEntry(entry);
     }
 
-    const sseDelivered = notificationBroker.publishOutboxEntry(entry);
+    const isRetryAttempt = Number(entry?.attempts || 0) > 0;
+    const sseDelivered = isRetryAttempt ? 0 : notificationBroker.publishOutboxEntry(entry);
+    const plan = buildOutboxDispatchPlan(entry);
 
     if (config.outbox.deliveryMode !== 'fcm') {
-      const plan = buildOutboxDispatchPlan(entry);
+      const emailRes = await sendOutboxNotificationEmails(entry, options);
+      const emailHardFailure = Boolean(
+        emailRes && !emailRes.skipped && emailRes.attempted > 0 && emailRes.sentCount === 0
+      );
+
       return {
-        sent: true,
+        sent: !emailHardFailure,
         provider: 'supabase',
         mode: config.outbox.deliveryMode,
         targetScope: plan.targetScope,
         sseDelivered,
+        email: emailRes,
+        ...(emailHardFailure ? { error: emailRes.error || 'Notification email delivery failed' } : {}),
         deliveredAt: new Date().toISOString()
       };
     }
 
-    const plan = buildOutboxDispatchPlan(entry);
     const fcmPayload = buildFcmPayload({
       title: plan.title,
       body: plan.body,
       data: plan.data
     });
 
-    if (plan.targetScope === 'all_employees') {
+    const fcmPromise = (() => {
+      if (plan.targetScope === 'all_employees') {
+        return sendToTopic('all_employees', fcmPayload);
+      }
+      if (plan.targetScope === 'employees' || plan.empIds.length > 0) {
+        return sendToEmployees({
+          empIds: plan.empIds,
+          title: plan.title,
+          body: plan.body,
+          data: plan.data
+        });
+      }
+      if (plan.officeId) {
+        return sendToTopic(`office_${plan.officeId}`, fcmPayload);
+      }
       return sendToTopic('all_employees', fcmPayload);
-    }
-    if (plan.targetScope === 'employees' || plan.empIds.length > 0) {
-      return sendToEmployees({
-        empIds: plan.empIds,
-        title: plan.title,
-        body: plan.body,
-        data: plan.data
-      });
-    }
-    if (plan.officeId) {
-      return sendToTopic(`office_${plan.officeId}`, fcmPayload);
-    }
-    return sendToTopic('all_employees', fcmPayload);
+    })();
+
+    const [fcmRes, emailRes] = await Promise.all([
+      fcmPromise,
+      sendOutboxNotificationEmails(entry, options)
+    ]);
+
+    return {
+      ...fcmRes,
+      sent: Boolean(fcmRes?.sent || (emailRes && !emailRes.skipped && emailRes.sentCount > 0)),
+      sseDelivered,
+      email: emailRes
+    };
   },
 
   /**

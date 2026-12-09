@@ -20,6 +20,6 @@ const baseHandler = serverless(app, {
 export const handler = async (event, context) => {
   context.callbackWaitsForEmptyEventLoop = false;
   const response = await baseHandler(event, context);
-  await flushOutboxWorker(3500);
+  await flushOutboxWorker(9000);
   return response;
 };

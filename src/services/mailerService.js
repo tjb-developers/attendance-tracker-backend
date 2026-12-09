@@ -62,6 +62,9 @@ export function getTransporter() {
 
   const transportConfig = config.smtp.service
     ? {
+        pool: true,
+        maxConnections: 3,
+        maxMessages: 100,
         service: config.smtp.service,
         auth: {
           user: config.smtp.user,
@@ -69,6 +72,9 @@ export function getTransporter() {
         }
       }
     : {
+        pool: true,
+        maxConnections: 3,
+        maxMessages: 100,
         host: config.smtp.host,
         port: config.smtp.port,
         secure: config.smtp.secure,
@@ -228,6 +234,178 @@ export async function sendOtpEmail({
     role,
     officeName,
     ttlMinutes
+  });
+  return sendMail({ to, ...template });
+}
+
+function getNotificationCategoryLabel(eventType, metadata = {}) {
+  const kind = String(metadata?.kind || '').trim().toLowerCase();
+  if (kind === 'holiday') return 'Holiday Notice';
+
+  const normalized = String(eventType || '').trim().toLowerCase();
+  const labels = {
+    announcement: 'Official Announcement',
+    leave: 'Leave Update',
+    roster: 'Duty Roster Update',
+    office_visit: 'Field Work / Out-Duty Update',
+    overtime: 'Overtime Update'
+  };
+  return labels[normalized] || 'Attendance Notification';
+}
+
+function formatIstTimestamp(rawDate) {
+  if (!rawDate) return '';
+  const dt = new Date(rawDate);
+  if (Number.isNaN(dt.getTime())) return '';
+  try {
+    return `${dt.toLocaleString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true
+    })} IST`;
+  } catch {
+    return dt.toISOString();
+  }
+}
+
+function sanitizeHttpUrl(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  const clean = raw.trim();
+  return /^https?:\/\//i.test(clean) ? clean : '';
+}
+
+function sanitizeSubjectSegment(raw, fallback = 'Notification') {
+  const clean = String(raw ?? '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return clean || fallback;
+}
+
+/**
+ * Renders HTML and plain-text emails for Supabase NotificationOutbox events
+ * (announcements, holidays, leaves, duty rosters, field work, overtime).
+ */
+export function renderNotificationEmail({
+  eventType = 'announcement',
+  title = 'New Notification',
+  message = '',
+  senderName = 'TJB Administration',
+  recipientName = '',
+  officeName = '',
+  attachment = null,
+  metadata = null,
+  createdAt = null
+}) {
+  const categoryLabel = getNotificationCategoryLabel(eventType, metadata || {});
+  const cleanTitle = sanitizeSubjectSegment(title, categoryLabel);
+  const cleanMessage = String(message ?? '').trim();
+  const cleanSender = sanitizeSubjectSegment(senderName, 'TJB Administration');
+  const cleanOfficeName = String(officeName || '').trim();
+  const greetingName = String(recipientName || '').trim() || 'Team Member';
+  const formattedTime = formatIstTimestamp(createdAt);
+
+  const attachmentUrl = sanitizeHttpUrl(attachment?.url);
+  const attachmentName = sanitizeSubjectSegment(attachment?.name, 'Attachment.pdf');
+
+  const safeEyebrow = escapeHtml(
+    cleanOfficeName ? `${cleanOfficeName} • ${categoryLabel}` : `TJB Attendance • ${categoryLabel}`
+  );
+  const safeTitle = escapeHtml(cleanTitle);
+  const safeGreetingName = escapeHtml(greetingName);
+  const safeSender = escapeHtml(cleanSender);
+  const safeMessageHtml = cleanMessage
+    ? escapeHtml(cleanMessage).replace(/\r?\n/g, '<br />')
+    : '<em>No additional details provided.</em>';
+
+  const systemTitle = cleanOfficeName ? `${cleanOfficeName} Attendance System` : 'TJB Attendance System';
+  const subject = `[${categoryLabel}] ${cleanTitle}`;
+
+  const textLines = [
+    `Hello ${greetingName},`,
+    '',
+    `${categoryLabel}: ${cleanTitle}`,
+    ...(cleanMessage ? ['', cleanMessage] : []),
+    ...(attachmentUrl ? ['', `Attachment (${attachmentName}): ${attachmentUrl}`] : []),
+    '',
+    `Issued by: ${cleanSender}`,
+    ...(formattedTime ? [`Time: ${formattedTime}`] : []),
+    '',
+    `- ${systemTitle}`,
+    'Attendance System • Automated Notification Mailer',
+    'Designed and Developed by IT Team, TJB'
+  ];
+
+  const attachmentHtml = attachmentUrl
+    ? `
+      <div style="margin:18px 0 4px;padding:12px 14px;background:#f1f5f9;border:1px solid #cbd5e1;border-radius:8px;">
+        <div style="font-size:12px;color:#475569;margin-bottom:6px;">Attachment: <strong>${escapeHtml(attachmentName)}</strong></div>
+        <a href="${escapeHtml(attachmentUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;background:#1e3a8a;color:#ffffff;text-decoration:none;font-size:13px;font-weight:600;padding:8px 14px;border-radius:6px;">View / Download PDF</a>
+      </div>`
+    : '';
+
+  const html = `
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /></head>
+<body style="margin:0;padding:24px;background-color:#f8fafc;font-family:Arial,Helvetica,sans-serif;color:#0f172a;">
+  <div style="max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;">
+    <div style="background:#1e3a8a;color:#ffffff;padding:20px 24px;">
+      <div style="font-size:11px;letter-spacing:1px;text-transform:uppercase;opacity:0.9;">${safeEyebrow}</div>
+      <h1 style="margin:6px 0 0;font-size:19px;font-weight:700;line-height:1.35;">${safeTitle}</h1>
+    </div>
+    <div style="padding:24px;">
+      <p style="margin:0 0 14px;font-size:14px;line-height:1.5;">Hello <strong>${safeGreetingName}</strong>,</p>
+      <div style="font-size:14px;line-height:1.65;color:#1e293b;background:#f8fafc;border-left:4px solid #1e3a8a;padding:14px 16px;border-radius:0 8px 8px 0;">
+        ${safeMessageHtml}
+      </div>
+      ${attachmentHtml}
+      <div style="margin-top:20px;padding-top:14px;border-top:1px solid #e2e8f0;font-size:12px;color:#475569;line-height:1.6;">
+        <div><strong>Issued by:</strong> ${safeSender}</div>
+        ${formattedTime ? `<div><strong>Date &amp; Time:</strong> ${escapeHtml(formattedTime)}</div>` : ''}
+      </div>
+    </div>
+    <div style="background:#f8fafc;border-top:1px solid #e2e8f0;padding:14px 24px;font-size:11px;color:#64748b;text-align:center;line-height:1.6;">
+      <div>Attendance System &bull; Automated Notification Mailer</div>
+      <div style="margin-top:2px;">Designed and Developed by IT Team, TJB</div>
+    </div>
+  </div>
+</body>
+</html>`.trim();
+
+  return {
+    subject,
+    text: textLines.join('\n'),
+    html
+  };
+}
+
+export async function sendNotificationEmail({
+  to,
+  eventType = 'announcement',
+  title = 'New Notification',
+  message = '',
+  senderName = 'TJB Administration',
+  recipientName = '',
+  officeName = '',
+  attachment = null,
+  metadata = null,
+  createdAt = null
+}) {
+  const template = renderNotificationEmail({
+    eventType,
+    title,
+    message,
+    senderName,
+    recipientName,
+    officeName,
+    attachment,
+    metadata,
+    createdAt
   });
   return sendMail({ to, ...template });
 }

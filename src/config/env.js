@@ -48,6 +48,7 @@ export const config = {
   },
   outbox: {
     enabled: process.env.OUTBOX_WORKER_ENABLED !== 'false',
+    emailEnabled: process.env.OUTBOX_EMAIL_ENABLED !== 'false',
     deliveryMode: (process.env.OUTBOX_DELIVERY_MODE || 'supabase').trim().toLowerCase(),
     pollIntervalMs: Math.max(1000, parseInt(process.env.OUTBOX_POLL_INTERVAL_MS || '5000', 10)),
     batchSize: Math.min(100, Math.max(1, parseInt(process.env.OUTBOX_BATCH_SIZE || '20', 10)))

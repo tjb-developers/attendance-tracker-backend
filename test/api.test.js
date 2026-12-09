@@ -30,7 +30,9 @@ import {
   buildFcmPayload,
   formatAnnouncementNotification,
   extractPdfFileName,
-  buildOutboxDispatchPlan
+  buildOutboxDispatchPlan,
+  resolveOutboxEmailRecipients,
+  sendOutboxNotificationEmails
 } from '../src/services/notificationService.js';
 import { getFirebaseStatus } from '../src/config/firebase.js';
 import { startOutboxWorker, stopOutboxWorker } from '../src/jobs/notificationOutboxWorker.js';
@@ -38,6 +40,8 @@ import { notificationBroker } from '../src/services/notificationBroker.js';
 import {
   renderOtpEmail,
   sendOtpEmail,
+  renderNotificationEmail,
+  sendNotificationEmail,
   setMailerTransportOverride,
   getMailerStatus
 } from '../src/services/mailerService.js';
@@ -2792,6 +2796,170 @@ async function runTests() {
       else process.env.NETLIFY = prevNetlifyEnv;
     }
     console.log('    ✓ Netlify serverless handler, CORS preflight & stateless SSE fallback verified');
+
+    console.log('\n--> Testing Notification Outbox Nodemailer email rendering, recipient resolution & dispatch');
+    const leaveMail = renderNotificationEmail({
+      eventType: 'leave',
+      title: 'Leave Approved',
+      message: 'Your Earned Leave for 2026-12-10 has been approved.',
+      senderName: 'Rakesh Saha',
+      recipientName: 'Ananya Roy',
+      officeName: 'Agartala Division Office',
+      createdAt: '2026-12-09T07:00:00Z'
+    });
+    assert.strictEqual(leaveMail.subject, '[Leave Update] Leave Approved');
+    assert.ok(leaveMail.html.includes('Agartala Division Office'));
+    assert.ok(leaveMail.html.includes('Ananya Roy'));
+    assert.ok(leaveMail.text.includes('Earned Leave'));
+
+    const holidayMail = renderNotificationEmail({
+      eventType: 'announcement',
+      title: 'Holiday Declared: Foundation Day',
+      message: '2026-12-15 is a holiday.',
+      senderName: 'Super Admin',
+      metadata: { kind: 'holiday' },
+      attachment: { name: 'circular.pdf', url: 'https://example.com/circular.pdf' }
+    });
+    assert.strictEqual(holidayMail.subject, '[Holiday Notice] Holiday Declared: Foundation Day');
+    assert.ok(holidayMail.html.includes('View / Download PDF'));
+    assert.ok(holidayMail.text.includes('https://example.com/circular.pdf'));
+
+    // Mock Supabase tables to test employees / office / all_employees resolution & suspended filtering
+    const createMockDb = ({ employees, users, adminOffices, offices, authUsers = {} }) => ({
+      from(table) {
+        const filters = [];
+        const builder = {
+          select() { return builder; },
+          eq(col, val) { filters.push({ op: 'eq', col, val }); return builder; },
+          in(col, vals) { filters.push({ op: 'in', col, vals }); return builder; },
+          async maybeSingle() {
+            const res = await builder.then((r) => r);
+            return { data: res.data[0] || null, error: null };
+          },
+          then(resolve) {
+            let source = [];
+            if (table === 'Employee') source = employees;
+            else if (table === 'User') source = users;
+            else if (table === 'AdminOffice') source = adminOffices;
+            else if (table === 'Office') source = offices;
+
+            const filtered = source.filter((row) => filters.every((f) => {
+              if (f.op === 'eq') return String(row[f.col] ?? '') === String(f.val ?? '');
+              if (f.op === 'in') return f.vals.map(String).includes(String(row[f.col] ?? ''));
+              return true;
+            }));
+            return Promise.resolve({ data: filtered, error: null }).then(resolve);
+          }
+        };
+        return builder;
+      },
+      auth: {
+        admin: {
+          async getUserById(id) {
+            return { data: { user: authUsers[id] || null }, error: null };
+          }
+        }
+      }
+    });
+
+    const office1Id = '11111111-1111-4111-8111-111111111111';
+    const office2Id = '22222222-2222-4222-8222-222222222222';
+    const emp1Id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1';
+    const emp2Id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2';
+    const multiAdminId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1';
+    const superAdminId = 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1';
+
+    const mockDb = createMockDb({
+      offices: [{ office_id: office1Id, office_name: 'HQ Agartala' }],
+      employees: [
+        { emp_id: emp1Id, emp_name: 'Active Emp', emp_email: 'Active.Emp@tjb.gov.in', emp_official_id: office1Id },
+        { emp_id: emp2Id, emp_name: 'Suspended Emp', emp_email: 'suspended@tjb.gov.in', emp_official_id: office1Id },
+        { emp_id: multiAdminId, emp_name: 'Multi Office Admin', emp_email: 'admin.multi@tjb.gov.in', emp_official_id: office2Id }
+      ],
+      users: [
+        { user_Id: emp1Id, user_status: 'active', office_id: office1Id },
+        { user_Id: emp2Id, user_status: 'suspended', office_id: office1Id },
+        { user_Id: multiAdminId, user_status: 'active', office_id: office2Id }
+      ],
+      adminOffices: [
+        { admin_id: multiAdminId, office_id: office1Id }
+      ],
+      authUsers: {
+        [superAdminId]: { email: 'super.admin@tjb.gov.in', user_metadata: { full_name: 'TJB Super Admin' } }
+      }
+    });
+
+    const resolvedOffice = await resolveOutboxEmailRecipients(
+      { target_scope: 'office', office_id: office1Id },
+      { supabase: mockDb }
+    );
+    assert.strictEqual(resolvedOffice.officeName, 'HQ Agartala');
+    assert.deepStrictEqual(
+      resolvedOffice.recipients.map((r) => r.email).sort(),
+      ['active.emp@tjb.gov.in', 'admin.multi@tjb.gov.in']
+    );
+
+    const resolvedExplicit = await resolveOutboxEmailRecipients(
+      { target_scope: 'employees', target_emp_id: emp1Id, target_emp_ids: [emp1Id, emp2Id, superAdminId] },
+      { supabase: mockDb }
+    );
+    assert.deepStrictEqual(
+      resolvedExplicit.recipients.map((r) => r.email).sort(),
+      ['active.emp@tjb.gov.in', 'super.admin@tjb.gov.in']
+    );
+
+    const sentNotifEmails = [];
+    try {
+      setMailerTransportOverride({
+        async sendMail(mail) {
+          sentNotifEmails.push(mail);
+          return { messageId: `<notif-${sentNotifEmails.length}@test.local>` };
+        }
+      });
+
+      const emailBatchRes = await sendOutboxNotificationEmails(
+        {
+          outbox_id: 'dddddddd-dddd-4ddd-8ddd-ddddddddddd1',
+          event_type: 'office_visit',
+          title: 'Field Work Approved',
+          message: 'Your field work visit was approved.',
+          sender_name: 'HQ Admin',
+          office_id: office1Id,
+          target_scope: 'office',
+          created_at: '2026-12-09T07:10:00Z'
+        },
+        { resolveRecipients: (entry) => resolveOutboxEmailRecipients(entry, { supabase: mockDb }) }
+      );
+      assert.strictEqual(emailBatchRes.attempted, 2);
+      assert.strictEqual(emailBatchRes.sentCount, 2);
+      assert.strictEqual(emailBatchRes.failedCount, 0);
+      assert.strictEqual(sentNotifEmails.length, 2);
+      assert.strictEqual(sentNotifEmails[0].subject, '[Field Work / Out-Duty Update] Field Work Approved');
+
+      setMailerTransportOverride({
+        async sendMail() {
+          throw new Error('Simulated SMTP outage');
+        }
+      });
+      const failedDispatchRes = await notificationService.dispatchOutboxEntry(
+        {
+          outbox_id: 'dddddddd-dddd-4ddd-8ddd-ddddddddddd2',
+          event_type: 'roster',
+          title: 'Roster Updated',
+          message: 'Shift changed to 09:30.',
+          target_scope: 'employees',
+          target_emp_id: emp1Id
+        },
+        { resolveRecipients: (entry) => resolveOutboxEmailRecipients(entry, { supabase: mockDb }) }
+      );
+      assert.strictEqual(failedDispatchRes.sent, false);
+      assert.strictEqual(failedDispatchRes.email.attempted, 1);
+      assert.strictEqual(failedDispatchRes.email.sentCount, 0);
+      assert.strictEqual(failedDispatchRes.email.failedCount, 1);
+    } finally {
+      setMailerTransportOverride(null);
+    }
+    console.log('    ✓ Notification Outbox Nodemailer templates, Admin/Employee resolution & retry handling verified');
 
     console.log('\n================================================================================');
     console.log(' ALL TESTS PASSED: VALIDATION, AUTH, AND CONTROLLER RPC CALLS VERIFIED!');
